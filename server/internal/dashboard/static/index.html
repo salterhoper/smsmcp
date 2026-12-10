@@ -1,0 +1,169 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>smsmcp dashboard</title>
+<link rel="stylesheet" href="app.css">
+<script src="app.js" defer></script>
+</head>
+<body>
+
+<section id="login" class="login hidden">
+  <form id="login-form" class="card login-card">
+    <h1>smsmcp</h1>
+    <p class="muted">Sign in with the dashboard token. Run <code>smsmcp dashboard</code> on the server to print a new one.</p>
+    <label>Dashboard token
+      <input id="login-token" type="password" autocomplete="current-password" placeholder="sma_…" required>
+    </label>
+    <p id="login-error" class="error hidden"></p>
+    <button type="submit" class="primary">Sign in</button>
+  </form>
+</section>
+
+<div id="app" class="app hidden">
+  <nav class="sidebar">
+    <div class="brand">smsmcp <span id="version" class="muted small"></span></div>
+    <a href="#overview" data-view="overview">Overview</a>
+    <a href="#devices" data-view="devices">Devices</a>
+    <a href="#pairing" data-view="pairing">Pair a phone</a>
+    <a href="#keys" data-view="keys">API keys</a>
+    <a href="#mcp" data-view="mcp">MCP requests</a>
+    <a href="#messages" data-view="messages">Messages</a>
+    <a href="#webhooks" data-view="webhooks">Webhooks</a>
+    <div class="spacer"></div>
+    <button id="logout" class="link">Sign out</button>
+  </nav>
+
+  <main>
+    <div id="banner" class="banner hidden"></div>
+
+    <section data-section="overview">
+      <header><h2>Overview</h2><span id="ov-meta" class="muted small"></span></header>
+      <div id="ov-tiles" class="tiles"></div>
+      <h3>Outbound in the last 24 hours</h3>
+      <div id="ov-status" class="chips"></div>
+    </section>
+
+    <section data-section="devices">
+      <header><h2>Devices</h2><span class="muted small">Refreshes every 5 seconds</span></header>
+      <div class="table-wrap"><table id="dev-table">
+        <thead><tr><th>Phone</th><th>Number</th><th>Status</th><th>Connection</th><th>Battery</th><th>Signal</th><th>App</th><th>Last seen</th><th></th></tr></thead>
+        <tbody></tbody>
+      </table></div>
+      <p id="dev-empty" class="empty hidden">No phones paired yet. Open <a href="#pairing">Pair a phone</a>.</p>
+    </section>
+
+    <section data-section="pairing">
+      <header><h2>Pair a phone</h2></header>
+      <div class="card">
+        <ol class="steps">
+          <li>Install the smsmcp Gateway app on the Android phone.</li>
+          <li>Create a pairing code below and scan it in the app (or paste the link).</li>
+          <li>Pick the SIM and enter its number. The phone texts itself a code to prove the number; it turns <b>active</b> here when that arrives.</li>
+        </ol>
+        <button id="pair-new" class="primary">Create pairing code</button>
+        <div id="pair-result" class="pair hidden">
+          <img id="pair-qr" alt="Pairing QR code">
+          <div class="pair-info">
+            <label>Pairing link <input id="pair-link" readonly></label>
+            <button id="pair-copy">Copy link</button>
+            <p id="pair-expiry" class="muted"></p>
+            <p class="muted small">The phone must be able to reach <code id="pair-url"></code>. If it can't, restart the server with <code>-public-url</code>.</p>
+          </div>
+        </div>
+      </div>
+      <h3>Waiting for verification</h3>
+      <div id="pair-pending" class="muted">None.</div>
+    </section>
+
+    <section data-section="keys">
+      <header><h2>API keys</h2></header>
+      <form id="key-form" class="card inline-form">
+        <label>New key for <input id="key-name" placeholder="agent name, e.g. claude-desktop" maxlength="64" required></label>
+        <button type="submit" class="primary">Create key</button>
+      </form>
+      <div id="key-secret" class="card secret hidden">
+        <p><b>Copy this key now.</b> It is shown once and can't be recovered.</p>
+        <pre id="key-secret-value"></pre>
+        <p class="muted small">Connect Claude Code:</p>
+        <pre id="key-secret-cmd"></pre>
+        <button id="key-secret-copy">Copy key</button>
+        <button id="key-secret-close" class="link">Done</button>
+      </div>
+      <div class="table-wrap"><table id="key-table">
+        <thead><tr><th>Name</th><th>ID</th><th>Prefix</th><th>Created</th><th>Last used</th><th>Status</th><th></th></tr></thead>
+        <tbody></tbody>
+      </table></div>
+    </section>
+
+    <section data-section="mcp">
+      <header><h2>MCP requests</h2><span class="muted small">Newest first, kept 30 days</span></header>
+      <form id="mcp-filter" class="filters">
+        <select id="mcp-key"><option value="">All keys</option></select>
+        <select id="mcp-tool">
+          <option value="">All tools</option>
+          <option>send_sms</option><option>get_message</option><option>list_messages</option>
+          <option>list_conversations</option><option>wait_for_reply</option><option>list_devices</option>
+        </select>
+        <label class="check"><input id="mcp-errors" type="checkbox"> Errors only</label>
+      </form>
+      <div class="table-wrap"><table id="mcp-table">
+        <thead><tr><th>Time</th><th>Key</th><th>Method</th><th>Tool</th><th>Duration</th><th>Result</th></tr></thead>
+        <tbody></tbody>
+      </table></div>
+      <button id="mcp-more" class="hidden">Load older</button>
+      <p id="mcp-empty" class="empty hidden">No requests yet.</p>
+    </section>
+
+    <section data-section="messages">
+      <header><h2>Messages</h2></header>
+      <form id="send-form" class="card send-form">
+        <h3>Send an SMS</h3>
+        <div class="row">
+          <label>To <input id="send-to" placeholder="+255712345678" required></label>
+          <label>From phone <select id="send-device"><option value="">Most recently seen</option></select></label>
+        </div>
+        <label>Message <textarea id="send-body" rows="3" maxlength="1600" required></textarea></label>
+        <div class="row end"><span id="send-count" class="muted small">0 / 1600</span><button type="submit" class="primary">Send</button></div>
+        <p id="send-result" class="hidden"></p>
+      </form>
+      <form id="msg-filter" class="filters">
+        <input id="msg-number" placeholder="Number">
+        <select id="msg-direction"><option value="">Both directions</option><option value="out">Outbound</option><option value="in">Inbound</option></select>
+        <select id="msg-status">
+          <option value="">Any status</option>
+          <option>queued</option><option>dispatched</option><option>accepted</option><option>sending</option>
+          <option>sent</option><option>delivered</option><option>failed</option><option>unknown</option><option>received</option>
+        </select>
+      </form>
+      <div class="table-wrap"><table id="msg-table">
+        <thead><tr><th>Time</th><th></th><th>Number</th><th>Message</th><th>Status</th><th>Attempts</th></tr></thead>
+        <tbody></tbody>
+      </table></div>
+      <button id="msg-more" class="hidden">Load older</button>
+      <p id="msg-empty" class="empty hidden">No messages.</p>
+    </section>
+
+    <section data-section="webhooks">
+      <header><h2>Webhooks</h2></header>
+      <form id="wh-form" class="card inline-form">
+        <label>Endpoint URL <input id="wh-url" type="url" placeholder="https://example.com/sms-events" required></label>
+        <button type="submit" class="primary">Add webhook</button>
+      </form>
+      <div id="wh-secret" class="card secret hidden">
+        <p><b>Signing secret</b> (verify <code>Webhook-Signature</code> with it):</p>
+        <pre id="wh-secret-value"></pre>
+        <button id="wh-secret-close" class="link">Done</button>
+      </div>
+      <div class="table-wrap"><table id="wh-table">
+        <thead><tr><th>URL</th><th>Delivered</th><th>Pending</th><th>Dead</th><th>Last error</th><th></th></tr></thead>
+        <tbody></tbody>
+      </table></div>
+      <p id="wh-empty" class="empty hidden">No webhooks. Events: sms.received, sms.sent, sms.delivered, sms.failed, sms.unknown.</p>
+    </section>
+  </main>
+</div>
+</body>
+</html>

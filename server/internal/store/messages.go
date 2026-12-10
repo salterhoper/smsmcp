@@ -150,6 +150,7 @@ func (s *Store) Dispatchable(ctx context.Context, deviceID string, limit int) ([
 	rows, err := s.db.QueryContext(ctx, `SELECT `+msgCols+` FROM messages
 		WHERE device_id = ? AND direction = 'out'
 		  AND (status = 'queued' OR (status = 'dispatched' AND lease_until < ?))
+		  AND device_id IN (SELECT id FROM devices WHERE status = 'active')
 		ORDER BY created_at LIMIT ?`, deviceID, nowMs(), limit)
 	if err != nil {
 		return nil, err
@@ -251,7 +252,14 @@ type ListFilter struct {
 	Status    string
 	Before    int64 // created_at < Before (ms); 0 = no bound
 	After     int64 // created_at > After (ms); 0 = no bound
-	Limit     int
+	// StoredAfter keeps messages the server stored after this time (ms).
+	// For inbound SMS created_at is the carrier timestamp, which can be far
+	// in the past when the phone was offline, so "replies since now" must use
+	// this instead. Only meaningful with Direction "in".
+	StoredAfter int64
+	// Oldest returns the oldest matches first instead of the newest.
+	Oldest bool
+	Limit  int
 }
 
 func (s *Store) ListMessages(ctx context.Context, f ListFilter) ([]Message, error) {
@@ -272,6 +280,9 @@ func (s *Store) ListMessages(ctx context.Context, f ListFilter) ([]Message, erro
 	if f.After > 0 {
 		where, args = append(where, "created_at > ?"), append(args, f.After)
 	}
+	if f.StoredAfter > 0 {
+		where, args = append(where, "updated_at > ?"), append(args, f.StoredAfter)
+	}
 	if f.Limit <= 0 || f.Limit > 200 {
 		f.Limit = 50
 	}
@@ -279,7 +290,14 @@ func (s *Store) ListMessages(ctx context.Context, f ListFilter) ([]Message, erro
 	if len(where) > 0 {
 		q += " WHERE " + strings.Join(where, " AND ")
 	}
-	q += " ORDER BY created_at DESC LIMIT ?"
+	col, dir := "created_at", "DESC"
+	if f.StoredAfter > 0 {
+		col = "updated_at"
+	}
+	if f.Oldest {
+		dir = "ASC"
+	}
+	q += " ORDER BY " + col + " " + dir + ", id " + dir + " LIMIT ?"
 	rows, err := s.db.QueryContext(ctx, q, append(args, f.Limit)...)
 	if err != nil {
 		return nil, err

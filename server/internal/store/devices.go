@@ -126,9 +126,71 @@ func (s *Store) ActivateDevice(ctx context.Context, id string) (bool, error) {
 	return n == 1, nil
 }
 
-func (s *Store) SetDeviceStatus(ctx context.Context, id, status string) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE devices SET status = ? WHERE id = ?`, status, id)
-	return err
+// DisableDevice stops a phone from connecting and resolves the outbound
+// messages it still holds on the server side:
+//   - queued messages never left the server, so they fail and are safe to resend;
+//   - dispatched messages may have reached the phone, so they become unknown
+//     (the same rule as a phone that crashes mid-send: never assume "not sent").
+//
+// Messages the phone already accepted are left alone; it may still report them.
+// It returns how many messages were failed and marked unknown.
+func (s *Store) DisableDevice(ctx context.Context, id string) (failed, unknown int, err error) {
+	err = s.tx(ctx, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(ctx, `UPDATE devices SET status = 'disabled' WHERE id = ? AND status != 'disabled'`, id)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			var one int
+			if err := tx.QueryRowContext(ctx, `SELECT 1 FROM devices WHERE id = ?`, id).Scan(&one); errors.Is(err, sql.ErrNoRows) {
+				return ErrNotFound
+			} else if err != nil {
+				return err
+			}
+			return nil // already disabled
+		}
+		resolve := func(from, to, reason, event string) (int, error) {
+			rows, err := tx.QueryContext(ctx, `SELECT id FROM messages WHERE device_id = ? AND direction = 'out' AND status = ?`, id, from)
+			if err != nil {
+				return 0, err
+			}
+			var msgIDs []string
+			for rows.Next() {
+				var mid string
+				if err := rows.Scan(&mid); err != nil {
+					rows.Close()
+					return 0, err
+				}
+				msgIDs = append(msgIDs, mid)
+			}
+			rows.Close()
+			if err := rows.Err(); err != nil {
+				return 0, err
+			}
+			for _, mid := range msgIDs {
+				if _, err := tx.ExecContext(ctx, `UPDATE messages SET status = ?, status_rank = ?, error = ?, updated_at = ?
+					WHERE id = ? AND status = ?`, to, statusRank[to], reason, nowMs(), mid, from); err != nil {
+					return 0, err
+				}
+				m, err := scanMsg(tx.QueryRowContext(ctx, `SELECT `+msgCols+` FROM messages WHERE id = ?`, mid))
+				if err != nil {
+					return 0, err
+				}
+				if err := enqueueEvent(ctx, tx, event, m); err != nil {
+					return 0, err
+				}
+			}
+			return len(msgIDs), nil
+		}
+		if failed, err = resolve(StatusQueued, StatusFailed,
+			"gateway phone was disabled before this message left the server; it was not sent", "sms.failed"); err != nil {
+			return err
+		}
+		unknown, err = resolve(StatusDispatched, StatusUnknown,
+			"gateway phone was disabled before it confirmed this message; it may or may not have been sent", "sms.unknown")
+		return err
+	})
+	return failed, unknown, err
 }
 
 type Heartbeat struct {

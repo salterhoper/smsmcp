@@ -22,6 +22,8 @@ type Deps struct {
 	Hub     *hub.Hub
 	MCP     *mcpserver.Server
 	Version string
+	// Dashboard serves /dashboard/ when set.
+	Dashboard http.Handler
 }
 
 // Routes:
@@ -30,6 +32,7 @@ type Deps struct {
 //	POST /v1/pair          phone pairing (token from QR)
 //	GET  /v1/device/ws     phone WebSocket (device token)
 //	*    /mcp              MCP Streamable HTTP (API key)
+//	*    /dashboard/       admin web UI (dashboard token), when enabled
 func Router(d Deps) http.Handler {
 	mux := http.NewServeMux()
 
@@ -44,6 +47,11 @@ func Router(d Deps) http.Handler {
 	mcpHandler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return srv }, nil)
 	mux.Handle("/mcp", auth.RequireBearerToken(verifier(d.Store), nil)(mcpHandler))
 
+	if d.Dashboard != nil {
+		mux.Handle("/dashboard/", d.Dashboard)
+		mux.Handle("GET /{$}", http.RedirectHandler("/dashboard/", http.StatusFound))
+	}
+
 	return mux
 }
 
@@ -57,6 +65,7 @@ func verifier(st *store.Store) auth.TokenVerifier {
 		} else if err != nil {
 			return nil, err
 		}
+		_ = st.TouchAPIKey(ctx, k.ID) // best effort; only feeds "last used" on the dashboard
 		return &auth.TokenInfo{UserID: k.ID, Expiration: time.Now().Add(time.Hour)}, nil
 	}
 }

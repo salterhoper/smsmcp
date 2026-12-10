@@ -19,6 +19,7 @@ import (
 
 	"github.com/salterhoper/smsmcp/server/internal/api"
 	"github.com/salterhoper/smsmcp/server/internal/config"
+	"github.com/salterhoper/smsmcp/server/internal/dashboard"
 	"github.com/salterhoper/smsmcp/server/internal/hub"
 	"github.com/salterhoper/smsmcp/server/internal/mcpserver"
 	"github.com/salterhoper/smsmcp/server/internal/outbox"
@@ -40,10 +41,12 @@ Usage:
   smsmcp keys create <name>      create an API key for an agent
   smsmcp keys list | revoke <id>
   smsmcp webhooks add <url>      send SMS events to a URL
-  smsmcp webhooks list
+  smsmcp webhooks list | remove <id>
+  smsmcp dashboard               print a new web dashboard login token
   smsmcp version
 
-Global flags (or env): -data (SMSMCP_DATA), -addr (SMSMCP_ADDR), -public-url (SMSMCP_PUBLIC_URL)
+Global flags (or env): -data (SMSMCP_DATA), -addr (SMSMCP_ADDR), -public-url (SMSMCP_PUBLIC_URL),
+  -dashboard=false (SMSMCP_DASHBOARD=off) to turn the web dashboard off
 `
 
 func main() {
@@ -58,6 +61,7 @@ func main() {
 	fs.StringVar(&cfg.DataDir, "data", cfg.DataDir, "data directory")
 	fs.StringVar(&cfg.Addr, "addr", cfg.Addr, "listen address")
 	fs.StringVar(&cfg.PublicURL, "public-url", cfg.PublicURL, "URL phones use to reach this server")
+	fs.BoolVar(&cfg.Dashboard, "dashboard", cfg.Dashboard, "serve the web dashboard at /dashboard/")
 	fs.Parse(args)
 	args = fs.Args()
 
@@ -77,6 +81,8 @@ func main() {
 		err = withStore(cfg, func(st *store.Store) error { return keysCmd(st, args) })
 	case "webhooks":
 		err = withStore(cfg, func(st *store.Store) error { return webhooksCmd(st, args) })
+	case "dashboard":
+		err = withStore(cfg, func(st *store.Store) error { return dashboardCmd(st, cfg) })
 	case "version", "-v", "--version":
 		fmt.Println(version)
 	case "help", "-h", "--help":
@@ -114,23 +120,55 @@ func serve(cfg config.Config) error {
 	h := hub.New(st, log)
 	go h.Run(ctx)
 	go outbox.New(st, log).Run(ctx)
+	go prune(ctx, st, log)
 
+	deps := api.Deps{Store: st, Hub: h, MCP: &mcpserver.Server{Store: st, Notify: h, Version: version, Log: log}, Version: version}
+	if cfg.Dashboard {
+		deps.Dashboard = dashboard.Handler(dashboard.Deps{
+			Store: st, Hub: h, PublicURL: cfg.ResolvedPublicURL(), Version: version, StartedAt: time.Now(),
+		})
+		if ok, err := st.HasAdminToken(ctx); err == nil && !ok {
+			log.Info("web dashboard has no login token yet; run `smsmcp dashboard` to create one")
+		}
+	}
 	srv := &http.Server{
 		Addr:              cfg.Addr,
-		Handler:           api.Router(api.Deps{Store: st, Hub: h, MCP: &mcpserver.Server{Store: st, Notify: h, Version: version}, Version: version}),
+		Handler:           api.Router(deps),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
+	shutdownDone := make(chan struct{})
 	go func() {
+		defer close(shutdownDone)
 		<-ctx.Done()
 		sctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		srv.Shutdown(sctx)
 	}()
-	log.Info("smsmcp listening", "addr", cfg.Addr, "public_url", cfg.ResolvedPublicURL(), "data", cfg.DataDir, "version", version)
+	log.Info("smsmcp listening", "addr", cfg.Addr, "public_url", cfg.ResolvedPublicURL(), "data", cfg.DataDir,
+		"dashboard", cfg.Dashboard, "version", version)
 	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		return err
 	}
+	// ListenAndServe returns as soon as Shutdown starts. Wait for in-flight
+	// requests to finish before the deferred store Close.
+	<-shutdownDone
 	return nil
+}
+
+// prune deletes old dedup, outbox and log rows once an hour.
+func prune(ctx context.Context, st *store.Store, log *slog.Logger) {
+	t := time.NewTicker(time.Hour)
+	defer t.Stop()
+	for {
+		if err := st.Prune(ctx); err != nil && ctx.Err() == nil {
+			log.Warn("prune", "err", err)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+	}
 }
 
 // stdio serves MCP on stdin/stdout. It shares the database with `serve`,
@@ -142,7 +180,7 @@ func stdio(cfg config.Config) error {
 		return err
 	}
 	defer st.Close()
-	srv := (&mcpserver.Server{Store: st, Version: version}).New()
+	srv := (&mcpserver.Server{Store: st, Version: version, Log: slog.New(slog.NewTextHandler(os.Stderr, nil))}).New()
 	return srv.Run(context.Background(), &mcp.StdioTransport{})
 }
 
@@ -167,6 +205,14 @@ func initCmd(cfg config.Config) error {
 			fmt.Println("API keys already exist; create another with `smsmcp keys create <name>`.")
 			fmt.Println()
 		}
+		if has, err := st.HasAdminToken(ctx); err != nil {
+			return err
+		} else if !has {
+			if err := dashboardCmd(st, cfg); err != nil {
+				return err
+			}
+			fmt.Println()
+		}
 		return printPairing(st, cfg)
 	})
 }
@@ -187,7 +233,20 @@ func printPairing(st *store.Store, cfg config.Config) error {
 func devicesCmd(st *store.Store, args []string) error {
 	ctx := context.Background()
 	if len(args) == 2 && args[0] == "disable" {
-		return st.SetDeviceStatus(ctx, args[1], store.DeviceDisabled)
+		failed, unknown, err := st.DisableDevice(ctx, args[1])
+		if errors.Is(err, store.ErrNotFound) {
+			return fmt.Errorf("no device with id %q; list them with `smsmcp devices`", args[1])
+		} else if err != nil {
+			return err
+		}
+		fmt.Printf("Disabled %s. A running server disconnects it within a few seconds.\n", args[1])
+		if failed+unknown > 0 {
+			fmt.Printf("%d queued message(s) failed (not sent); %d pushed but unconfirmed message(s) are now unknown.\n", failed, unknown)
+		}
+		return nil
+	}
+	if len(args) > 0 {
+		return errors.New("usage: smsmcp devices [disable <id>]")
 	}
 	devs, err := st.ListDevices(ctx)
 	if err != nil {
@@ -220,7 +279,13 @@ func keysCmd(st *store.Store, args []string) error {
 		fmt.Printf("Created %s (%s). Shown once:\n  %s\n", k.ID, k.Name, secret)
 		return nil
 	case len(args) == 2 && args[0] == "revoke":
-		return st.RevokeAPIKey(ctx, args[1])
+		if err := st.RevokeAPIKey(ctx, args[1]); errors.Is(err, store.ErrNotFound) {
+			return fmt.Errorf("no active key with id %q; list them with `smsmcp keys list`", args[1])
+		} else if err != nil {
+			return err
+		}
+		fmt.Printf("Revoked %s. Agents using it are refused from now on.\n", args[1])
+		return nil
 	case len(args) == 0 || (len(args) == 1 && args[0] == "list"):
 		keys, err := st.ListAPIKeys(ctx)
 		if err != nil {
@@ -255,10 +320,32 @@ func webhooksCmd(st *store.Store, args []string) error {
 		if err != nil {
 			return err
 		}
+		if len(eps) == 0 {
+			fmt.Println("No webhooks. Add one with `smsmcp webhooks add <url>`.")
+		}
 		for _, e := range eps {
 			fmt.Printf("%s  %s\n", e.ID, e.URL)
 		}
 		return nil
+	case len(args) == 2 && args[0] == "remove":
+		if err := st.RemoveWebhookEndpoint(ctx, args[1]); errors.Is(err, store.ErrNotFound) {
+			return fmt.Errorf("no active webhook with id %q; list them with `smsmcp webhooks list`", args[1])
+		} else if err != nil {
+			return err
+		}
+		fmt.Printf("Removed %s. Its pending deliveries were dropped.\n", args[1])
+		return nil
 	}
-	return errors.New("usage: smsmcp webhooks add <url> | list")
+	return errors.New("usage: smsmcp webhooks add <url> | list | remove <id>")
+}
+
+func dashboardCmd(st *store.Store, cfg config.Config) error {
+	tok, err := dashboard.NewAdminToken(context.Background(), st)
+	if err != nil {
+		return err
+	}
+	fmt.Println("Web dashboard login token (shown once; this replaces any earlier token and signs out open sessions):")
+	fmt.Printf("  %s\n", tok)
+	fmt.Printf("Open %s/dashboard/ and paste it.\n", cfg.ResolvedPublicURL())
+	return nil
 }

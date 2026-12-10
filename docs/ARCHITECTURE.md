@@ -17,10 +17,11 @@
 
 | Package | Responsibility |
 |---|---|
-| `cmd/smsmcp` | CLI entry: `init`, `serve`, `stdio`, `pair`, `devices`, `keys`, `webhooks` |
+| `cmd/smsmcp` | CLI entry: `init`, `serve`, `stdio`, `pair`, `devices`, `keys`, `webhooks`, `dashboard` |
 | `internal/store` | All SQL. Schema, migrations, and every idempotency constraint |
 | `internal/hub` | Device WebSocket: auth, dispatch with leases, status/inbound handling, number verification |
-| `internal/mcpserver` | MCP tool definitions and handlers |
+| `internal/mcpserver` | MCP tool definitions and handlers; middleware that logs every request to `mcp_requests` |
+| `internal/dashboard` | Admin web UI at `/dashboard/` (embedded HTML/JS/CSS) and its JSON API under `/dashboard/api/` |
 | `internal/outbox` | Webhook delivery worker and Standard Webhooks signing |
 | `internal/pairing` | Pairing links and `POST /v1/pair` |
 | `internal/api` | HTTP routing and API key auth for `/mcp` |
@@ -29,6 +30,9 @@
 Background loops started by `serve`:
 - **hub.Run**: every 3 s (or on notify) pushes dispatchable messages to connected phones.
 - **outbox.Run**: every 2 s delivers due webhooks.
+- **prune**: hourly, deletes `inbound_seen` rows older than 90 days, finished outbox events and the MCP request log after 30 days, and expired pairing tokens and dashboard sessions. Messages are never deleted.
+
+The dashboard reads live connection state from the hub (`Hub.Connections`) and everything else from the store. Disabling a phone there calls `Store.DisableDevice` and `Hub.Disconnect`; when the CLI disables one, the running server notices on its next dispatch pass and closes the connection.
 
 `smsmcp stdio` only opens the database. It queues messages, and the running `serve` process's dispatcher picks them up.
 
@@ -78,4 +82,4 @@ See the "Invariants" section of `AGENTS.md`. The full table with rationale is in
 
 ## Data model
 
-See `server/internal/store/migrations.go`. Its tables are `api_keys`, `pairing_tokens`, `devices`, `messages`, `inbound_seen`, `webhook_endpoints`, `events_outbox` and `webhook_deliveries`.
+See `server/internal/store/migrations.go`. Its tables are `api_keys`, `pairing_tokens`, `devices`, `messages`, `inbound_seen`, `webhook_endpoints`, `events_outbox` and `webhook_deliveries`, plus `settings` (dashboard token hash), `admin_sessions` and `mcp_requests` from migration 2.

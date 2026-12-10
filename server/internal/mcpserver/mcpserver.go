@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strconv"
 	"strings"
 	"time"
@@ -34,6 +35,8 @@ type Server struct {
 	Store   *store.Store
 	Notify  Notifier
 	Version string
+	// Log receives failures to write the request log; nil discards them.
+	Log *slog.Logger
 }
 
 // New builds an MCP server with all tools registered.
@@ -43,6 +46,7 @@ func (s *Server) New() *mcp.Server {
 			"Always pass an idempotency_key to send_sms that stays the same if you retry the same send. " +
 			"Use wait_for_reply to block until someone answers.",
 	})
+	srv.AddReceivingMiddleware(s.recordRequests)
 	mcp.AddTool(srv, &mcp.Tool{Name: "send_sms", Description: "Queue an SMS to be sent from the paired phone. " +
 		"Safe to retry: calls with the same idempotency_key return the original message instead of sending twice."}, s.sendSMS)
 	mcp.AddTool(srv, &mcp.Tool{Name: "get_message", Description: "Get one message and its delivery status."}, s.getMessage)
@@ -54,10 +58,67 @@ func (s *Server) New() *mcp.Server {
 }
 
 func keyID(req *mcp.CallToolRequest) string {
-	if req != nil && req.Extra != nil && req.Extra.TokenInfo != nil && req.Extra.TokenInfo.UserID != "" {
-		return req.Extra.TokenInfo.UserID
+	if req == nil {
+		return LocalKeyID
+	}
+	return extraKeyID(req.Extra)
+}
+
+func extraKeyID(extra *mcp.RequestExtra) string {
+	if extra != nil && extra.TokenInfo != nil && extra.TokenInfo.UserID != "" {
+		return extra.TokenInfo.UserID
 	}
 	return LocalKeyID
+}
+
+const maxLoggedParams = 2000
+
+// recordRequests logs every MCP request (not notifications or pings) to the
+// store so the dashboard can show what agents are doing.
+func (s *Server) recordRequests(next mcp.MethodHandler) mcp.MethodHandler {
+	return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+		start := time.Now()
+		res, err := next(ctx, method, req)
+		if strings.HasPrefix(method, "notifications/") || method == "ping" {
+			return res, err
+		}
+		rec := store.MCPRequest{
+			APIKeyID:   extraKeyID(req.GetExtra()),
+			Method:     method,
+			DurationMs: time.Since(start).Milliseconds(),
+			CreatedAt:  start.UnixMilli(),
+		}
+		if p, ok := req.GetParams().(*mcp.CallToolParamsRaw); ok && p != nil {
+			rec.Tool = p.Name
+			rec.Params = truncate(string(p.Arguments), maxLoggedParams)
+		}
+		if err != nil {
+			rec.Error = truncate(err.Error(), maxLoggedParams)
+		} else if r, ok := res.(*mcp.CallToolResult); ok && r != nil && r.IsError {
+			rec.Error = "tool error"
+			for _, c := range r.Content {
+				if t, ok := c.(*mcp.TextContent); ok && t.Text != "" {
+					rec.Error = truncate(t.Text, maxLoggedParams)
+					break
+				}
+			}
+		}
+		// Log even if the client went away mid-call.
+		if lerr := s.Store.RecordMCPRequest(context.WithoutCancel(ctx), rec); lerr != nil && s.Log != nil {
+			s.Log.Warn("record mcp request", "err", lerr)
+		}
+		return res, err
+	}
+}
+
+func truncate(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n] + "…"
 }
 
 type SendIn struct {
@@ -202,15 +263,23 @@ func (s *Server) waitForReply(ctx context.Context, _ *mcp.CallToolRequest, in Wa
 	for {
 		// Inbound numbers may be formatted differently from what the agent
 		// passed (+255... vs 0...), so match loosely on recent inbound.
-		msgs, err := s.Store.ListMessages(ctx, store.ListFilter{Direction: "in", After: since.UnixMilli(), Limit: 200})
+		// Filter on when the server stored the SMS, not its carrier
+		// timestamp: a reply that reaches a phone after it was offline
+		// carries an older timestamp but is still new to the agent.
+		msgs, err := s.Store.ListMessages(ctx, store.ListFilter{
+			Direction: "in", StoredAfter: since.UnixMilli(), Oldest: true, Limit: 200})
 		if err != nil && ctx.Err() == nil {
 			return nil, WaitOut{}, err
 		}
-		for i := len(msgs) - 1; i >= 0; i-- { // oldest first
-			if phone.SameNumber(msgs[i].PeerNumber, from) {
-				m := msgs[i]
+		for _, m := range msgs {
+			if phone.SameNumber(m.PeerNumber, from) {
 				return nil, WaitOut{Message: &m}, nil
 			}
+		}
+		if len(msgs) == 200 {
+			// More than a page of other inbound arrived; move the window on
+			// so the next poll sees the rest.
+			since = time.UnixMilli(msgs[len(msgs)-1].UpdatedAt - 1)
 		}
 		select {
 		case <-ctx.Done():

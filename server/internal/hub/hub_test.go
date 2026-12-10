@@ -192,3 +192,80 @@ func TestMCPRequiresAPIKey(t *testing.T) {
 		t.Fatalf("good key: %d", c)
 	}
 }
+
+// A device disabled from another process (the CLI) is disconnected by the
+// running server and can't reconnect.
+func TestDisabledDeviceIsDisconnected(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "dis.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	h := hub.New(st, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go h.Run(ctx)
+	srv := httptest.NewServer(api.Router(api.Deps{Store: st, Hub: h, MCP: &mcpserver.Server{Store: st}}))
+	defer srv.Close()
+
+	link, _ := pairing.NewLink(ctx, st, srv.URL)
+	u, _ := url.Parse(link)
+	body, _ := json.Marshal(map[string]any{"token": u.Query().Get("token"), "phone_number": "+255700000001"})
+	resp, err := http.Post(srv.URL+"/v1/pair", "application/json", bytes.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var pr struct {
+		DeviceToken string `json:"device_token"`
+		DeviceID    string `json:"device_id"`
+	}
+	json.NewDecoder(resp.Body).Decode(&pr)
+	resp.Body.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/v1/device/ws"
+	dial := func() (*websocket.Conn, error) {
+		ws, _, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{HTTPHeader: http.Header{"Authorization": {"Bearer " + pr.DeviceToken}}})
+		return ws, err
+	}
+	ws, err := dial()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ws.CloseNow()
+	(&fakePhone{t: t, ws: ws}).next("hello")
+
+	// A second connection from the same phone replaces the first without
+	// stalling the hub.
+	ws2, err := dial()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ws2.CloseNow()
+	p2 := &fakePhone{t: t, ws: ws2}
+	p2.next("hello")
+	start := time.Now()
+	for !h.Connected(pr.DeviceID) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if time.Since(start) > time.Second {
+		t.Fatal("hub lock held while closing the replaced connection")
+	}
+
+	if _, _, err := st.DisableDevice(ctx, pr.DeviceID); err != nil {
+		t.Fatal(err)
+	}
+	h.Notify()
+	rctx, rcancel := context.WithTimeout(ctx, 8*time.Second)
+	defer rcancel()
+	for {
+		if _, _, err := ws2.Read(rctx); err != nil {
+			if websocket.CloseStatus(err) != websocket.StatusPolicyViolation {
+				t.Fatalf("connection ended with %v, want a policy-violation close", err)
+			}
+			break
+		}
+	}
+	if _, err := dial(); err == nil {
+		t.Fatal("disabled device reconnected")
+	}
+}

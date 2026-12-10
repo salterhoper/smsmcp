@@ -12,6 +12,7 @@ type Config struct {
 	DataDir   string // holds smsmcp.db
 	Addr      string // listen address, e.g. ":8080"
 	PublicURL string // URL phones and agents use to reach this server
+	Dashboard bool   // serve the admin web UI at /dashboard/
 }
 
 // Default fills settings from SMSMCP_* environment variables with sane fallbacks.
@@ -20,6 +21,7 @@ func Default() Config {
 		DataDir:   os.Getenv("SMSMCP_DATA"),
 		Addr:      envOr("SMSMCP_ADDR", ":8080"),
 		PublicURL: os.Getenv("SMSMCP_PUBLIC_URL"),
+		Dashboard: !isOff(os.Getenv("SMSMCP_DASHBOARD")),
 	}
 	if c.DataDir == "" {
 		if home, err := os.UserHomeDir(); err == nil {
@@ -53,6 +55,14 @@ func lanIP() string {
 	}
 	defer conn.Close()
 	return conn.LocalAddr().(*net.UDPAddr).IP.String()
+}
+
+func isOff(v string) bool {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "0", "off", "false", "no":
+		return true
+	}
+	return false
 }
 
 func envOr(k, def string) string {

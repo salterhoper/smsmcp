@@ -56,13 +56,25 @@ Or run it locally over stdio: `smsmcp stdio` (the `smsmcp serve` service must al
 | `wait_for_reply` | Wait for the next SMS from a number, e.g. a reply or a one-time code |
 | `list_devices` | Paired phones, battery and last seen |
 
+## Web dashboard
+
+`smsmcp serve` also serves an admin dashboard at `http://<your-host>:8080/dashboard/`. It shows which phones are online (battery, signal, last seen), every MCP request agents make (arguments, errors, timing), and recent messages. From it you can pair a phone with an on-screen QR code, create and revoke API keys, send a test SMS, and add or remove webhooks.
+
+Sign in with the token from:
+
+```sh
+smsmcp dashboard
+```
+
+`smsmcp init` prints one on first run. Running `smsmcp dashboard` again replaces the token and signs out every open session. To turn the dashboard off, start the server with `-dashboard=false` or `SMSMCP_DASHBOARD=off`. If the server is reachable from the internet, serve it over HTTPS so the session cookie is never sent in the clear.
+
 ## Webhooks
 
 ```sh
 smsmcp webhooks add https://example.com/sms-hook
 ```
 
-Events (`sms.received`, `sms.delivered`, …) are signed with the [Standard Webhooks](https://www.standardwebhooks.com) scheme. Retries keep the same `Webhook-Id`, so you can drop repeats. See [docs/PROTOCOL.md](docs/PROTOCOL.md).
+Remove one with `smsmcp webhooks remove <id>`. Events (`sms.received`, `sms.delivered`, …) are signed with the [Standard Webhooks](https://www.standardwebhooks.com) scheme. Retries keep the same `Webhook-Id`, so you can drop repeats. See [docs/PROTOCOL.md](docs/PROTOCOL.md).
 
 ## Limits to know
 

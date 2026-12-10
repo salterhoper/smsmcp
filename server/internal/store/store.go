@@ -20,10 +20,11 @@ import (
 )
 
 var (
-	ErrNotFound    = errors.New("not found")
-	ErrIdemReused  = errors.New("idempotency key was already used with a different recipient or body")
-	ErrNoDevice    = errors.New("no active gateway phone; pair one with `smsmcp pair`")
-	ErrTokenExpired = errors.New("pairing token is invalid, used, or expired; run `smsmcp pair` again")
+	ErrNotFound      = errors.New("not found")
+	ErrIdemReused    = errors.New("idempotency key was already used with a different recipient or body")
+	ErrNoDevice      = errors.New("no active gateway phone; pair one with `smsmcp pair`")
+	ErrTokenExpired  = errors.New("pairing token is invalid, used, or expired; run `smsmcp pair` again")
+	ErrBadWebhookURL = errors.New("webhook URL must be an absolute http:// or https:// URL")
 )
 
 type Store struct {
