@@ -95,4 +95,36 @@ CREATE TABLE webhook_deliveries (
 );
 CREATE INDEX webhook_due ON webhook_deliveries(status, next_attempt_at);
 `,
+
+	// 2: dashboard. Admin login, MCP request log, API key last use.
+	`
+ALTER TABLE api_keys ADD COLUMN last_used_at INTEGER;
+
+CREATE TABLE settings (
+  key   TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
+
+CREATE TABLE admin_sessions (
+  hash       TEXT PRIMARY KEY,
+  created_at INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL
+);
+
+CREATE TABLE mcp_requests (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  api_key_id  TEXT NOT NULL,
+  method      TEXT NOT NULL,
+  tool        TEXT,
+  params      TEXT,
+  error       TEXT,
+  duration_ms INTEGER NOT NULL,
+  created_at  INTEGER NOT NULL
+);
+CREATE INDEX mcp_requests_created ON mcp_requests(created_at);
+
+-- Inbound rows never change after insert, so updated_at is the time the
+-- server stored them. wait_for_reply filters on it.
+CREATE INDEX messages_dir_updated ON messages(direction, updated_at);
+`,
 }

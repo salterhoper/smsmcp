@@ -61,11 +61,13 @@ Streamable HTTP. Header: `Authorization: Bearer smk_…` (create one with `smsmc
 | `wait_for_reply` | `from`, `since?` (RFC3339), `timeout_seconds?` (≤600) | `{ message?, timed_out }` |
 | `list_devices` | none | `{ devices }` |
 
+`wait_for_reply` counts messages the server **stored** after `since` (default: the call's start), not their carrier timestamp, so a reply that reaches an offline phone late is still found.
+
 Idempotency for `send_sms`: keys are scoped per API key. Without `idempotency_key`, the server derives one from `(to, body, 10-minute bucket)`. With `allow_duplicate: true` every call sends.
 
 ## 4. Webhooks
 
-Register a receiver with `smsmcp webhooks add <url>`. It prints a `whsec_…` secret.
+Register a receiver with `smsmcp webhooks add <url>` (or on the dashboard). It prints a `whsec_…` secret.
 
 ```
 POST <url>
@@ -81,6 +83,12 @@ The key is the base64-decoded part of the secret after `whsec_` (Standard Webhoo
 { "type": "sms.received", "timestamp": 1731090000123, "data": { /* message */ } }
 ```
 
-Event types: `sms.received`, `sms.sent`, `sms.delivered`, `sms.failed`, `sms.unknown`.
+Event types: `sms.received`, `sms.sent`, `sms.delivered`, `sms.failed`, `sms.unknown`. Disabling a phone emits `sms.failed` for its messages still queued on the server and `sms.unknown` for ones pushed to it but not yet accepted.
+
+Remove a receiver with `smsmcp webhooks remove <id>`; its pending deliveries are marked dead. URLs must be absolute `http://` or `https://`.
 
 Any 2xx counts as delivered. Otherwise the server retries after 5 s, 30 s, 2 m, 10 m, 30 m, 1 h, 3 h and 6 h, then marks the delivery dead.
+
+## 5. Dashboard API: `/dashboard/api/`
+
+Internal to the bundled web UI and may change between releases; use MCP or the CLI for automation. Auth is the `smsmcp_session` cookie from `POST /dashboard/api/login {"token":"sma_…"}`. POSTs must send `Content-Type: application/json` and, if `Origin` is present, it must match the host. `POST /dashboard/api/messages` requires an `idempotency_key` (the UI makes one per form submission); it is stored as `user:<key>` under the API key id `dashboard`.

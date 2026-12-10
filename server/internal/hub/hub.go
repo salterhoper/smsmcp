@@ -66,6 +66,14 @@ type conn struct {
 	deviceID string
 	ws       *websocket.Conn
 	wmu      sync.Mutex
+	since    time.Time
+	remote   string
+}
+
+// ConnInfo describes a live phone connection.
+type ConnInfo struct {
+	ConnectedAt int64  `json:"connected_at"`
+	RemoteAddr  string `json:"remote_addr"`
 }
 
 func New(st *store.Store, log *slog.Logger) *Hub {
@@ -85,6 +93,28 @@ func (h *Hub) Connected(deviceID string) bool {
 	defer h.mu.Unlock()
 	_, ok := h.conns[deviceID]
 	return ok
+}
+
+// Connections returns the phones connected right now, by device id.
+func (h *Hub) Connections() map[string]ConnInfo {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	out := make(map[string]ConnInfo, len(h.conns))
+	for id, c := range h.conns {
+		out[id] = ConnInfo{ConnectedAt: c.since.UnixMilli(), RemoteAddr: c.remote}
+	}
+	return out
+}
+
+// Disconnect closes a phone's connection, if it has one. Used after the
+// device is disabled; the phone's token is then refused on reconnect.
+func (h *Hub) Disconnect(deviceID, reason string) {
+	h.mu.Lock()
+	c := h.conns[deviceID]
+	h.mu.Unlock()
+	if c != nil {
+		go c.ws.Close(websocket.StatusPolicyViolation, reason)
+	}
 }
 
 // Run dispatches queued messages to connected phones until ctx ends. It polls
@@ -113,6 +143,13 @@ func (h *Hub) Run(ctx context.Context) {
 }
 
 func (h *Hub) dispatch(ctx context.Context, c *conn) {
+	// The device may have been disabled from the CLI, which runs in another
+	// process and can't reach this connection directly.
+	if dev, err := h.Store.GetDevice(ctx, c.deviceID); err == nil && dev.Status == store.DeviceDisabled {
+		h.Log.Info("closing connection of disabled device", "device", c.deviceID)
+		go c.ws.Close(websocket.StatusPolicyViolation, "device disabled")
+		return
+	}
 	msgs, err := h.Store.Dispatchable(ctx, c.deviceID, 50)
 	if err != nil {
 		h.Log.Error("dispatchable", "err", err)
@@ -150,14 +187,16 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ws.SetReadLimit(256 << 10)
-	c := &conn{deviceID: dev.ID, ws: ws}
+	c := &conn{deviceID: dev.ID, ws: ws, since: time.Now(), remote: remoteAddr(r)}
 
 	h.mu.Lock()
-	if old, ok := h.conns[dev.ID]; ok {
-		old.ws.Close(websocket.StatusPolicyViolation, "replaced by a newer connection")
-	}
+	old := h.conns[dev.ID]
 	h.conns[dev.ID] = c
 	h.mu.Unlock()
+	if old != nil {
+		// Close waits for the close handshake, so never hold h.mu here.
+		go old.ws.Close(websocket.StatusPolicyViolation, "replaced by a newer connection")
+	}
 	h.Log.Info("phone connected", "device", dev.ID, "name", dev.Name)
 
 	defer func() {
@@ -280,6 +319,16 @@ func (h *Hub) handleInbound(ctx context.Context, deviceID string, f Frame) (bool
 		h.Log.Info("inbound sms", "id", m.ID, "from", m.PeerNumber)
 	}
 	return false, nil
+}
+
+// remoteAddr prefers the client address a reverse proxy reports. It is only
+// shown on the dashboard, never used for access decisions.
+func remoteAddr(r *http.Request) string {
+	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+		first, _, _ := strings.Cut(xff, ",")
+		return strings.TrimSpace(first)
+	}
+	return r.RemoteAddr
 }
 
 func (c *conn) write(ctx context.Context, f Frame) error {

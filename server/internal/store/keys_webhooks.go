@@ -4,17 +4,20 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"net/url"
+	"strings"
 	"time"
 
 	"github.com/salterhoper/smsmcp/server/internal/ids"
 )
 
 type APIKey struct {
-	ID        string `json:"id"`
-	Name      string `json:"name"`
-	Prefix    string `json:"prefix"`
-	CreatedAt int64  `json:"created_at"`
-	RevokedAt int64  `json:"revoked_at,omitempty"`
+	ID         string `json:"id"`
+	Name       string `json:"name"`
+	Prefix     string `json:"prefix"`
+	CreatedAt  int64  `json:"created_at"`
+	RevokedAt  int64  `json:"revoked_at,omitempty"`
+	LastUsedAt int64  `json:"last_used_at,omitempty"`
 }
 
 // CreateAPIKey stores a new key and returns its record plus the plaintext,
@@ -39,7 +42,7 @@ func (s *Store) APIKeyBySecret(ctx context.Context, secret string) (APIKey, erro
 }
 
 func (s *Store) ListAPIKeys(ctx context.Context) ([]APIKey, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id, name, prefix, created_at, COALESCE(revoked_at,0) FROM api_keys ORDER BY created_at`)
+	rows, err := s.db.QueryContext(ctx, `SELECT id, name, prefix, created_at, COALESCE(revoked_at,0), COALESCE(last_used_at,0) FROM api_keys ORDER BY created_at`)
 	if err != nil {
 		return nil, err
 	}
@@ -47,12 +50,21 @@ func (s *Store) ListAPIKeys(ctx context.Context) ([]APIKey, error) {
 	var out []APIKey
 	for rows.Next() {
 		var k APIKey
-		if err := rows.Scan(&k.ID, &k.Name, &k.Prefix, &k.CreatedAt, &k.RevokedAt); err != nil {
+		if err := rows.Scan(&k.ID, &k.Name, &k.Prefix, &k.CreatedAt, &k.RevokedAt, &k.LastUsedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, k)
 	}
 	return out, rows.Err()
+}
+
+// TouchAPIKey records that a key was used. It writes at most once a minute
+// per key so busy agents don't turn every request into a database write.
+func (s *Store) TouchAPIKey(ctx context.Context, id string) error {
+	now := nowMs()
+	_, err := s.db.ExecContext(ctx, `UPDATE api_keys SET last_used_at = ?
+		WHERE id = ? AND (last_used_at IS NULL OR last_used_at < ?)`, now, id, now-60_000)
+	return err
 }
 
 func (s *Store) RevokeAPIKey(ctx context.Context, id string) error {
@@ -75,9 +87,13 @@ type WebhookEndpoint struct {
 
 // AddWebhookEndpoint registers a receiver. The secret follows the Standard
 // Webhooks format ("whsec_" + base64 key).
-func (s *Store) AddWebhookEndpoint(ctx context.Context, url string) (WebhookEndpoint, error) {
-	e := WebhookEndpoint{ID: ids.New("whe"), URL: url, Secret: ids.WebhookSecret(), CreatedAt: nowMs()}
-	_, err := s.db.ExecContext(ctx, `INSERT INTO webhook_endpoints (id, url, secret, created_at) VALUES (?, ?, ?, ?)`,
+func (s *Store) AddWebhookEndpoint(ctx context.Context, rawURL string) (WebhookEndpoint, error) {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return WebhookEndpoint{}, ErrBadWebhookURL
+	}
+	e := WebhookEndpoint{ID: ids.New("whe"), URL: u.String(), Secret: ids.WebhookSecret(), CreatedAt: nowMs()}
+	_, err = s.db.ExecContext(ctx, `INSERT INTO webhook_endpoints (id, url, secret, created_at) VALUES (?, ?, ?, ?)`,
 		e.ID, e.URL, e.Secret, e.CreatedAt)
 	return e, err
 }
@@ -97,6 +113,23 @@ func (s *Store) ListWebhookEndpoints(ctx context.Context) ([]WebhookEndpoint, er
 		out = append(out, e)
 	}
 	return out, rows.Err()
+}
+
+// RemoveWebhookEndpoint disables an endpoint. Its pending deliveries are
+// marked dead so they stop counting as a backlog.
+func (s *Store) RemoveWebhookEndpoint(ctx context.Context, id string) error {
+	return s.tx(ctx, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(ctx, `UPDATE webhook_endpoints SET disabled_at = ? WHERE id = ? AND disabled_at IS NULL`, nowMs(), id)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			return ErrNotFound
+		}
+		_, err = tx.ExecContext(ctx, `UPDATE webhook_deliveries SET status = 'dead', last_error = 'endpoint removed'
+			WHERE endpoint_id = ? AND status = 'pending'`, id)
+		return err
+	})
 }
 
 type DueDelivery struct {
